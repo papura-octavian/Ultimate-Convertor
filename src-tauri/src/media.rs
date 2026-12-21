@@ -60,7 +60,9 @@ fn run_capture(mut cmd: Command) -> Result<Vec<u8>, String> {
 /// First frame of an image or video as PNG bytes.
 pub fn decode_still(path: &Path) -> Result<Vec<u8>, String> {
     let mut cmd = ffmpeg();
-    cmd.args(["-v", "error", "-i"]).arg(path).args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"]);
+    cmd.args(["-v", "error", "-i"]).arg(path).args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png"]);
+    // Uncompressed: the PNG only lives in the pipe, squeezing it doubled the decoding time.
+    cmd.args(["-compression_level", "0", "-pred", "none", "-"]);
     run_capture(cmd)
 }
 
@@ -83,6 +85,17 @@ pub fn thumbnail_jpeg(path: &Path, video: bool) -> Result<Vec<u8>, String> {
     } else {
         shot(false)
     }
+}
+
+/// Whether this PC has a working NVIDIA encoder (checked once, with a real two-frame encode).
+pub fn has_nvenc() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        let mut cmd = ffmpeg();
+        cmd.args(["-v", "error", "-f", "lavfi", "-i", "color=black:s=256x256:r=25", "-frames:v", "2"]);
+        cmd.args(["-c:v", "h264_nvenc", "-f", "null", "-"]);
+        cmd.stdin(Stdio::null()).output().is_ok_and(|o| o.status.success())
+    })
 }
 
 #[derive(Default, Debug)]
@@ -145,6 +158,7 @@ pub struct Settings {
     pub quality: u8,
     pub max_side: u32,
     pub fast: bool,
+    pub gpu: bool,
 }
 
 fn scale_filter(max_side: u32) -> Option<String> {
@@ -228,9 +242,12 @@ fn remux_args(target: &str, probe: &Probe) -> Option<Vec<String>> {
     Some(v)
 }
 
-fn video_args(target: &str, s: &Settings, has_audio: bool) -> Vec<String> {
+fn video_args(target: &str, s: &Settings, has_audio: bool, nvenc: bool) -> Vec<String> {
     let q = s.quality as f32;
-    let x264_crf = (28.0 - (q - 50.0) * 0.2).round().clamp(16.0, 40.0).to_string();
+    let x264_crf = (28.0 - (q - 50.0) * 0.2).round().clamp(16.0, 40.0);
+    // Measured: NVENC needs 3 steps more than x264 for about the same quality and size.
+    let nvenc_cq = (x264_crf + 3.0).to_string();
+    let x264_crf = x264_crf.to_string();
     let vp9_crf = (45.0 - (q - 50.0) * 0.3).round().clamp(15.0, 55.0).to_string();
     let mut v: Vec<String> = Vec::new();
     let mut push = |a: &[&str]| v.extend(a.iter().map(|s| s.to_string()));
@@ -264,7 +281,12 @@ fn video_args(target: &str, s: &Settings, has_audio: bool) -> Vec<String> {
         }
         _ => {
             // mp4, mov, mkv: H.264 plays everywhere.
-            push(&["-c:v", "libx264", "-preset", "veryfast", "-crf", &x264_crf, "-pix_fmt", "yuv420p"]);
+            if nvenc {
+                push(&["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", &nvenc_cq, "-b:v", "0"]);
+            } else {
+                push(&["-c:v", "libx264", "-preset", "veryfast", "-crf", &x264_crf]);
+            }
+            push(&["-pix_fmt", "yuv420p"]);
             push(&["-c:a", "aac", "-b:a", if s.quality >= 75 { "192k" } else { "160k" }]);
             if target != "mkv" {
                 push(&["-movflags", "+faststart"]);
@@ -304,7 +326,8 @@ pub fn convert(
     cancel: &AtomicBool,
     progress: &dyn Fn(f32),
 ) -> Result<(), String> {
-    let p = probe(input);
+    // A still needs no probing, and skipping it saves starting ffmpeg twice.
+    let p = if target == "avif" { Probe::default() } else { probe(input) };
     let src_is_audio_only = p.video.is_none();
 
     let mut attempts: Vec<Vec<String>> = Vec::new();
@@ -328,7 +351,10 @@ pub fn convert(
                 attempts.push(r);
             }
         }
-        attempts.push(video_args(target, s, p.audio.is_some()));
+        if s.gpu && matches!(target, "mp4" | "mov" | "mkv") && has_nvenc() {
+            attempts.push(video_args(target, s, p.audio.is_some(), true));
+        }
+        attempts.push(video_args(target, s, p.audio.is_some(), false));
     }
     attempts.dedup();
 
@@ -388,6 +414,8 @@ fn run(
     });
 
     progress(if duration.is_some() { 0.0 } else { -1.0 });
+    // The channel closes together with ffmpeg's stdout, so the end is noticed at once, not on the next poll.
+    let mut stdout_open = true;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -396,16 +424,18 @@ fn run(
             let _ = err_reader.join();
             return Err("canceled".into());
         }
-        let mut latest = None;
-        while let Ok(v) = rx.try_recv() {
-            latest = Some(v);
-        }
-        if let Some(v) = latest {
-            progress(v);
+        if stdout_open {
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(v) => progress(v),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => stdout_open = false,
+            }
+        } else {
+            thread::sleep(Duration::from_millis(2));
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(80)),
+            Ok(None) => {}
             Err(e) => return Err(e.to_string()),
         }
     };

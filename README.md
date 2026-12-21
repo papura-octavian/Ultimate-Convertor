@@ -27,19 +27,23 @@ GIF-urile animate pot deveni și MP4/WebM.
 
 ## Funcții
 
+- **Clic dreapta în Explorer**: selectezi unul sau mai multe fișiere, *Ultimate Convertor → JPG* (sau orice alt format) și conversia pornește singură. Pe Windows 11 meniul e sub „Afișați mai multe opțiuni” (`Shift+F10`). Se oprește din Setări
 - **Drag & drop** pentru fișiere și foldere (cu tot cu subfoldere); tot ce nu are un format cunoscut e ignorat
 - **Format pe grup**: un clic pe „JPG” la Imagini schimbă toate imaginile odată; fiecare fișier se poate schimba și separat
 - **Calitate** (un singur slider pentru JPG, WebP, AVIF, video și bitrate audio) și **dimensiune maximă** (4K, 1920, 1280 sau orice valoare)
 - **Mod rapid**: MKV → MP4, MP4 → M4A și altele similare copiază stream-urile fără re-encodare
-- **Un singur PDF** din mai multe imagini, în ordinea din listă
+- **Placa video**: MP4, MKV și MOV se codează pe NVIDIA (NVENC) când există una; altfel, sau dacă nu reușește, pe procesor
+- **Un singur PDF** din mai multe imagini, în ordinea din listă; în modul rapid pozele JPG intră în PDF neatinse, fără pierderi
 - Salvare lângă fișierul original sau într-un folder ales; numele existente nu sunt suprascrise niciodată (`poza (2).jpg`)
-- Bară de progres reală pentru video/audio, buton de oprire, „Arată în folder”, cât a scăzut fișierul
-- Orientarea EXIF a pozelor de pe telefon e aplicată automat
+- Progres pe fișier și total, cu timp rămas, și pe butonul din bara de activități; buton de oprire, „Arată în folder”, cât a scăzut fișierul
+- Orientarea EXIF a pozelor de pe telefon e aplicată automat, iar profilul de culoare se păstrează la JPG și PNG
+- Fereastra se adaptează la orice dimensiune (de la 460×420) și își ține minte locul; `Ctrl` `+` / `-` mărește sau micșorează interfața
+- PC-ul nu intră în sleep în timpul unei conversii
 - **Unități**: lungime, masă, temperatură, volum, suprafață, viteză, timp, date digitale, presiune, energie, putere, unghi, consum
-- **Numere**: zecimal, hexazecimal, binar, octal, roman (fără limită de mărime), și Text ↔ Base64
+- **Numere**: zecimal, hexazecimal, binar, octal, roman (fără limită de mărime), dată ↔ timestamp Unix și Text ↔ Base64
 - **Culori**: HEX, RGB, HSL, HSV, CMYK, ARGB, contrast WCAG și nuanțe
 - Interfață în **română** și **engleză**
-- Scurtături: `Ctrl+O` adaugă fișiere · `Ctrl+Enter` convertește / oprește
+- Scurtături: `Ctrl+O` adaugă fișiere · `Ctrl+Enter` convertește / oprește · `Ctrl+1…4` schimbă secțiunea
 
 ## Instalare
 
@@ -50,11 +54,12 @@ Descarcă `UltimateConvertor-Setup-x.y.z.exe` din [Releases](../../releases/late
 - **[Tauri 2](https://tauri.app)**: fereastra nativă cu WebView2, installer mic (~30 MB cu ffmpeg cu tot)
 - **Rust** ([src-tauri/src](src-tauri/src))
   - [`lib.rs`](src-tauri/src/lib.rs): comenzile, planificarea numelor de ieșire, două cozi de lucru (video-ul greu pe 2 fire, restul pe câte un fir pe nucleu), evenimente de progres, oprire
-  - [`images.rs`](src-tauri/src/images.rs): decodare/encodare cu crate-ul `image` și `libwebp`; HEIC/AVIF se decodează prin ffmpeg
+  - [`images.rs`](src-tauri/src/images.rs): decodare/encodare cu crate-ul `image` și `libwebp`, redimensionare și JPEG cu SIMD; HEIC/AVIF se decodează prin ffmpeg
   - [`media.rs`](src-tauri/src/media.rs): ffmpeg (inclus ca sidecar): probe, remux, encodare, progres din `-progress pipe:1`
+  - [`explorer.rs`](src-tauri/src/explorer.rs): meniul de clic dreapta, scris în registry sub `HKEY_CURRENT_USER`
   - [`pdf.rs`](src-tauri/src/pdf.rs): un scriitor PDF minimal (o pagină JPEG per imagine)
   - [`data.rs`](src-tauri/src/data.rs): JSON/YAML/TOML/CSV printr-un model comun, Markdown → HTML
-- **UI** ([src](src)): HTML/CSS/JS simplu, fără framework și fără build, deci pornește instant
+- **UI** ([src](src)): HTML/CSS/JS simplu, fără framework și fără build, deci pornește instant; lista desenează doar rândurile vizibile
 
 ## Dezvoltare
 
@@ -74,8 +79,8 @@ npm run build      # installer-ul NSIS în src-tauri/target/release/bundle/nsis
 Workflow-ul [`.github/workflows/release.yml`](.github/workflows/release.yml) descarcă ffmpeg, rulează testele, construiește installer-ul și îl publică la fiecare tag de versiune:
 
 ```bash
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.2.3
+git push origin v1.2.3
 ```
 
 Versiunea se schimbă în `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` și `package.json`.

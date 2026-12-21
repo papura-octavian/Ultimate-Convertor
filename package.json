@@ -1,6 +1,6 @@
 {
   "name": "ultimate-convertor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Convert images, video, audio, data and documents fast. Tauri + Rust.",
   "license": "MIT",

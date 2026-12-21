@@ -299,7 +299,6 @@ function renderNumbers() {
     f.className = "num-field";
     f.innerHTML = `<span><em></em><button class="copy"></button></span><input spellcheck="false" />`;
     f.querySelector("em").textContent = t(key);
-    f.querySelector("em").style.fontStyle = "normal";
     f.querySelector(".copy").textContent = t("copy");
     f.dataset.key = key;
     grid.append(f);
@@ -308,12 +307,7 @@ function renderNumbers() {
     const field = e.target.closest(".num-field");
     if (field) setNumber(field.dataset.key, e.target.value);
   };
-  grid.onclick = (e) => {
-    const btn = e.target.closest(".copy");
-    if (!btn) return;
-    e.preventDefault();
-    copyText(btn.closest(".num-field").querySelector("input").value, btn);
-  };
+  grid.onclick = copyClick;
   setNumber("decimal", "255");
 }
 
@@ -344,6 +338,58 @@ function setNumber(key, raw) {
     }
   }
   if (self.querySelector("input").value !== raw) self.querySelector("input").value = raw;
+}
+
+/* ---------- Unix timestamps ---------- */
+
+const pad = (n) => String(n).padStart(2, "0");
+const localIso = (d) =>
+  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+
+const TIME_FIELDS = [
+  // 12+ digits can only be milliseconds.
+  ["unixSeconds", (d) => String(Math.floor(d / 1000)), (s) => (/^-?\d+$/.test(s) ? new Date(Number(s) * (s.replace("-", "").length > 11 ? 1 : 1000)) : null)],
+  ["isoUtc", (d) => d.toISOString().replace(".000Z", "Z"), (s) => new Date(/(z|[+-]\d\d:?\d\d)$/i.test(s) ? s : `${s.replace(" ", "T")}${s.length > 10 ? "Z" : ""}`)],
+  ["localTime", localIso, (s) => new Date(s.length > 10 ? s.replace(" ", "T") : `${s}T00:00`)],
+];
+let moment = new Date(Math.floor(Date.now() / 1000) * 1000);
+
+function renderTime() {
+  const grid = $("#time-grid");
+  grid.innerHTML = "";
+  for (const [key] of TIME_FIELDS) {
+    const f = document.createElement("label");
+    f.className = "num-field";
+    f.dataset.key = key;
+    f.innerHTML = `<span><em></em><button class="copy"></button></span><input spellcheck="false" />`;
+    f.querySelector("em").textContent = t(key);
+    f.querySelector(".copy").textContent = t("copy");
+    grid.append(f);
+  }
+  const now = document.createElement("button");
+  now.className = "btn ghost";
+  now.textContent = t("now");
+  now.onclick = () => setTime(new Date(Math.floor(Date.now() / 1000) * 1000));
+  grid.append(now);
+  grid.oninput = (e) => {
+    const field = e.target.closest(".num-field");
+    const raw = e.target.value.trim();
+    const date = TIME_FIELDS.find((f) => f[0] === field.dataset.key)[2](raw);
+    const ok = date && !Number.isNaN(date.getTime());
+    field.classList.toggle("bad", !ok && raw !== "");
+    if (ok) setTime(date, field);
+  };
+  grid.onclick = copyClick;
+  setTime(moment);
+}
+
+function setTime(date, except) {
+  moment = date;
+  for (const f of document.querySelectorAll("#time-grid .num-field")) {
+    if (f === except) continue;
+    f.classList.remove("bad");
+    f.querySelector("input").value = TIME_FIELDS.find((x) => x[0] === f.dataset.key)[1](date);
+  }
 }
 
 function initBase64() {
@@ -490,7 +536,7 @@ function renderColorFields() {
     const f = document.createElement("label");
     f.className = "num-field";
     f.dataset.name = name;
-    f.innerHTML = `<span><em style="font-style:normal"></em><button class="copy"></button></span><input spellcheck="false" />`;
+    f.innerHTML = `<span><em></em><button class="copy"></button></span><input spellcheck="false" />`;
     f.querySelector("em").textContent = name;
     f.querySelector(".copy").textContent = t("copy");
     box.append(f);
@@ -502,12 +548,7 @@ function renderColorFields() {
     field.classList.toggle("bad", !rgb);
     if (rgb) setColor(rgb, field);
   };
-  box.onclick = (e) => {
-    const btn = e.target.closest(".copy");
-    if (!btn) return;
-    e.preventDefault();
-    copyText(btn.closest(".num-field").querySelector("input").value, btn);
-  };
+  box.onclick = copyClick;
   setColor(color);
 }
 
@@ -550,6 +591,13 @@ function setColor(rgb, except) {
 
 /* ---------- shared ---------- */
 
+function copyClick(e) {
+  const btn = e.target.closest(".copy");
+  if (!btn) return;
+  e.preventDefault();
+  copyText(btn.closest(".num-field").querySelector("input").value, btn);
+}
+
 async function copyText(text, btn) {
   try {
     await navigator.clipboard.writeText(text);
@@ -571,5 +619,6 @@ export function refreshTools() {
   const decimal = document.querySelector('.num-field[data-key="decimal"] input')?.value ?? "255";
   renderNumbers();
   setNumber("decimal", decimal || "255");
+  renderTime();
   renderColorFields();
 }

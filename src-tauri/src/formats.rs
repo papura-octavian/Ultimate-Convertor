@@ -88,3 +88,14 @@ pub fn is_video_target(t: &str) -> bool {
 pub fn is_audio_target(t: &str) -> bool {
     matches!(t, "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "aiff")
 }
+
+/// Every extension we can open, grouped by kind (for the Explorer menu).
+pub fn sources() -> impl Iterator<Item = (Kind, &'static str)> {
+    let list = |kind, exts: &'static [&'static str]| exts.iter().map(move |e| (kind, *e));
+    list(Kind::Image, IMAGE_NATIVE)
+        .chain(list(Kind::Image, IMAGE_FFMPEG))
+        .chain(list(Kind::Video, VIDEO))
+        .chain(list(Kind::Audio, AUDIO))
+        .chain(list(Kind::Data, DATA))
+        .chain(list(Kind::Document, DOCUMENT))
+}

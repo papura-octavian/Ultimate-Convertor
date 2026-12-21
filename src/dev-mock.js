@@ -2,6 +2,8 @@
 const listeners = {};
 const emit = (name, payload) => (listeners[name] || []).forEach((cb) => cb({ payload }));
 
+// `?files=2000` in the address fills the list with that many files.
+const extra = Number(new URLSearchParams(location.search).get("files")) || 0;
 const SAMPLE = [
   ["C:\\Photos\\IMG_2041.HEIC", "image", 3_400_000],
   ["C:\\Photos\\beach.png", "image", 8_100_000],
@@ -9,6 +11,7 @@ const SAMPLE = [
   ["C:\\Music\\live-session.flac", "audio", 41_000_000],
   ["C:\\Work\\config.yaml", "data", 4_200],
   ["C:\\Work\\notes.md", "document", 12_000],
+  ...Array.from({ length: extra }, (_, i) => [`C:\\Photos\\scan-${i + 1}.png`, "image", 900_000 + i]),
 ];
 const TARGETS = {
   image: ["jpg", "png", "webp", "avif", "gif", "bmp", "tiff", "ico", "tga", "qoi", "pdf"],
@@ -37,6 +40,8 @@ async function invoke(cmd, args) {
     };
   }
   if (cmd === "thumbnail") return null;
+  if (cmd === "take_incoming") return [];
+  if (cmd === "gpu_available" || cmd === "explorer_menu") return true;
   if (cmd === "cancel") return void (cancel = true);
   if (cmd === "convert") {
     cancel = false;
@@ -71,7 +76,19 @@ export default {
       return () => {};
     },
   },
-  dialog: { open: async ({ directory }) => (directory ? "C:\\Converted" : ["C:\\sample"]) },
+  dialog: { ask: async () => true, open: async ({ directory }) => (directory ? "C:\\Converted" : ["C:\\sample"]) },
   opener: { revealItemInDir: async () => {} },
+  window: {
+    getCurrentWindow: () => ({
+      minimize: async () => {},
+      toggleMaximize: async () => {},
+      isMaximized: async () => false,
+      close: async () => {},
+      onResized: async () => {},
+      onCloseRequested: async () => {},
+      setProgressBar: async () => {},
+      requestUserAttention: async () => {},
+    }),
+  },
   webview: { getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }) },
 };

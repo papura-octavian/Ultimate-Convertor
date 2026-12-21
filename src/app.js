@@ -6,6 +6,7 @@ import { initTools, refreshTools } from "./tools.js";
 const tauri = window.__TAURI__ ?? (await import("./dev-mock.js")).default;
 const { invoke } = tauri.core;
 const { listen } = tauri.event;
+const appWindow = tauri.window.getCurrentWindow();
 
 const $ = (sel) => document.querySelector(sel);
 const KINDS = ["image", "video", "audio", "data", "document"];
@@ -48,9 +49,12 @@ const state = {
     outDir: null,
     fast: true,
     mergePdf: false,
+    gpu: true,
     ...store.get("settings", {}),
   },
   lastOutput: null,
+  batch: null, // { files, started } while converting
+  autoStart: new Set(), // ids sent from Explorer with a format, converted as soon as possible
 };
 
 /* ---------- formatting ---------- */
@@ -86,31 +90,68 @@ function toast(msg) {
 
 /* ---------- adding files ---------- */
 
-async function addPaths(paths) {
+/** `targets` (path -> format) comes from the Explorer menu: those files convert right away. */
+async function addPaths(paths, targets = new Map()) {
   if (!paths?.length) return;
   const { files, skipped } = await invoke("inspect", { paths });
-  const known = new Set([...state.files.values()].map((f) => f.path));
+  const known = new Map([...state.files.values()].map((f) => [f.path, f]));
   let added = 0;
   for (const f of files) {
-    if (known.has(f.path)) continue;
-    known.add(f.path);
+    const wanted = f.targets.includes(targets.get(f.path)) ? targets.get(f.path) : null;
+    const old = known.get(f.path);
+    if (old) {
+      const busy = old.state === "queued" || old.state === "working";
+      if (!wanted || (busy && old.target === wanted)) continue;
+      if (!busy) {
+        old.target = wanted;
+        old.state = "idle";
+        state.autoStart.add(old.id);
+        continue;
+      }
+    }
     const preferred = state.groupTarget[f.kind];
     const file = {
       ...f,
       id: state.nextId++,
-      target: preferred && f.targets.includes(preferred) ? preferred : f.default_target,
+      target: wanted ?? (preferred && f.targets.includes(preferred) ? preferred : f.default_target),
       state: "idle",
       progress: 0,
+      fresh: true,
     };
+    known.set(f.path, file);
     state.files.set(file.id, file);
     state.order.push(file.id);
+    if (wanted) state.autoStart.add(file.id);
     added++;
-    queueThumb(file);
   }
   if (skipped) toast(t("skipped", skipped));
   else if (!added && !files.length) toast(t("noneSupported"));
   $("#summary").classList.add("hidden");
   renderAll();
+}
+
+/* ---------- files sent from Explorer ---------- */
+
+// Explorer starts the app once per selected file, so wait for the burst to end.
+function onIncoming() {
+  clearTimeout(onIncoming.timer);
+  onIncoming.timer = setTimeout(async () => {
+    const items = await invoke("take_incoming");
+    if (!items.length) return;
+    showTab("files");
+    await addPaths(
+      items.map((i) => i.path),
+      new Map(items.filter((i) => i.target).map((i) => [i.path, i.target])),
+    );
+    runAutoStart();
+  }, 300);
+}
+
+function runAutoStart() {
+  if (state.running || !state.autoStart.size) return;
+  const files = [...state.autoStart].map((id) => state.files.get(id)).filter((f) => f && f.state !== "done");
+  state.autoStart.clear();
+  start(files);
 }
 
 async function pickFiles() {
@@ -123,13 +164,14 @@ async function pickFolder() {
   if (picked) addPaths(Array.isArray(picked) ? picked : [picked]);
 }
 
-/* ---------- thumbnails (a few at a time) ---------- */
+/* ---------- thumbnails: only for rows on screen, a few at a time ---------- */
 
 const thumbQueue = [];
 let thumbsActive = 0;
 
 function queueThumb(file) {
-  if (file.kind !== "image" && file.kind !== "video") return;
+  if (file.thumbAsked || (file.kind !== "image" && file.kind !== "video")) return;
+  file.thumbAsked = true;
   thumbQueue.push(file);
   pumpThumbs();
 }
@@ -137,13 +179,16 @@ function queueThumb(file) {
 function pumpThumbs() {
   while (thumbsActive < 3 && thumbQueue.length) {
     const file = thumbQueue.shift();
-    if (!state.files.has(file.id)) continue;
+    if (!rows.has(file.id)) {
+      file.thumbAsked = false; // scrolled away before its turn
+      continue;
+    }
     thumbsActive++;
     invoke("thumbnail", { path: file.path })
       .then((url) => {
-        if (!url || !state.files.has(file.id)) return;
+        if (!url) return;
         file.thumb = url;
-        const box = document.querySelector(`.file[data-id="${file.id}"] .thumb`);
+        const box = rows.get(file.id)?.querySelector(".thumb");
         if (box) box.innerHTML = `<img src="${url}" alt="" />`;
       })
       .catch(() => {})
@@ -156,7 +201,8 @@ function pumpThumbs() {
 
 /* ---------- rendering ---------- */
 
-const rows = new Map(); // id -> <li>
+const ROW = 70; // row height + gap, same as in styles.css
+const rows = new Map(); // id -> <li>, only for the rows on screen
 
 function pending() {
   return state.order.map((id) => state.files.get(id)).filter((f) => f.state !== "done" && f.state !== "working");
@@ -195,7 +241,14 @@ function renderGroups() {
       b.onclick = () => setGroupTarget(kind, target);
       chips.append(b);
     }
-    row.append(chips);
+    // Small windows show this instead of the chips.
+    const select = document.createElement("select");
+    select.className = "target group-select";
+    select.disabled = state.running;
+    if (used.size > 1) select.append(new Option("…", "", true, true));
+    for (const target of targets) select.append(new Option(up(target), target, false, used.size === 1 && used.has(target)));
+    select.onchange = () => select.value && setGroupTarget(kind, select.value);
+    row.append(chips, select);
     box.append(row);
   }
 }
@@ -212,30 +265,37 @@ function setGroupTarget(kind, target) {
   renderAll();
 }
 
-function renderList() {
+/** Keeps only the visible rows in the page, so thousands of files scroll like ten. */
+function renderList(refresh = true) {
   const list = $("#files");
-  const alive = new Set(state.order);
+  const inner = $("#files-inner");
+  inner.style.height = `${Math.max(0, state.order.length * ROW - 6)}px`;
+  const first = Math.max(0, Math.floor(list.scrollTop / ROW) - 4);
+  const last = Math.min(state.order.length, Math.ceil((list.scrollTop + list.clientHeight) / ROW) + 4);
+  const visible = new Set(state.order.slice(first, last));
   for (const [id, li] of rows) {
-    if (!alive.has(id)) {
+    if (!visible.has(id)) {
       li.remove();
       rows.delete(id);
     }
   }
-  for (const id of state.order) {
-    let li = rows.get(id);
-    if (!li) {
-      li = createRow(state.files.get(id));
-      rows.set(id, li);
-      list.append(li);
+  for (let i = first; i < last; i++) {
+    const file = state.files.get(state.order[i]);
+    let li = rows.get(file.id);
+    const isNew = !li;
+    if (isNew) {
+      li = createRow(file);
+      rows.set(file.id, li);
+      inner.append(li);
+      queueThumb(file);
     }
-    updateRow(state.files.get(id));
+    li.style.top = `${i * ROW}px`;
+    if (isNew || refresh) updateRow(file);
   }
 }
 
 function createRow(file) {
   const li = document.createElement("li");
-  li.className = `file k-${file.kind}`;
-  li.dataset.id = file.id;
   li.innerHTML = `
     <div class="thumb">${file.thumb ? `<img src="${file.thumb}" alt="" />` : `<span class="kind-badge"><i>${icon(file.kind)}</i></span>`}</div>
     <div class="file-info"><div class="file-name"></div><div class="file-meta"></div></div>
@@ -261,7 +321,7 @@ function createRow(file) {
   };
   li.querySelector(".remove").onclick = () => {
     state.files.delete(file.id);
-    state.order = state.order.filter((id) => id !== file.id);
+    state.order.splice(state.order.indexOf(file.id), 1);
     renderAll();
   };
   return li;
@@ -270,11 +330,12 @@ function createRow(file) {
 function updateRow(file) {
   const li = rows.get(file.id);
   if (!li) return;
-  li.className = `file k-${file.kind} ${file.state}`;
+  li.className = `file k-${file.kind} ${file.state}${file.fresh ? " fresh" : ""}`;
+  if (file.fresh) setTimeout(() => (file.fresh = false), 300);
   const select = li.querySelector(".target");
   select.value = file.target;
   select.disabled = state.running;
-  li.querySelector(".remove").disabled = file.state === "working";
+  li.querySelector(".remove").disabled = file.state === "working" || file.state === "queued";
   li.querySelector(".remove").title = t("remove");
 
   const meta = li.querySelector(".file-meta");
@@ -310,16 +371,17 @@ function updateRow(file) {
       status.innerHTML = "";
       const link = document.createElement("button");
       link.className = "link";
-      link.innerHTML = `<i>${icon("check")}</i>${t("show")}`;
+      link.innerHTML = `<i>${icon("check")}</i><span>${t("show")}</span>`;
+      link.title = t("show");
       link.onclick = () => tauri.opener.revealItemInDir(file.output);
       status.append(link);
       break;
     }
     case "error":
-      status.innerHTML = `<i>${icon("alert")}</i>${t("error")}`;
+      status.innerHTML = `<i>${icon("alert")}</i><span>${t("error")}</span>`;
       break;
     case "canceled":
-      status.innerHTML = `<i>${icon("ban")}</i>${t("canceled")}`;
+      status.innerHTML = `<i>${icon("ban")}</i><span>${t("canceled")}</span>`;
       break;
     default:
       status.textContent = "";
@@ -348,14 +410,14 @@ function renderConvertButton() {
 /* ---------- converting ---------- */
 
 async function startOrStop() {
-  if (state.running) {
-    state.canceling = true;
-    renderConvertButton();
-    await invoke("cancel");
-    return;
-  }
-  const todo = pending();
-  if (!todo.length) return;
+  if (!state.running) return start(pending());
+  state.canceling = true;
+  renderConvertButton();
+  await invoke("cancel");
+}
+
+async function start(todo) {
+  if (state.running || !todo.length) return;
   const s = state.settings;
   if (s.outMode === "other" && !s.outDir) {
     await chooseOutDir();
@@ -368,8 +430,10 @@ async function startOrStop() {
   }
   state.running = true;
   state.canceling = false;
+  state.batch = { files: todo, started: Date.now() };
   $("#summary").classList.add("hidden");
   renderAll();
+  renderTotal();
   try {
     await invoke("convert", {
       jobs: todo.map((f) => ({ id: f.id, path: f.path, target: f.target })),
@@ -379,14 +443,58 @@ async function startOrStop() {
         outDir: s.outMode === "other" ? s.outDir : null,
         fast: s.fast,
         mergePdf: s.mergePdf,
+        gpu: s.gpu,
       },
     });
   } catch (e) {
     state.running = false;
+    state.batch = null;
     for (const f of todo) f.state = "idle";
     toast(String(e));
     renderAll();
+    renderTotal();
   }
+}
+
+/** Overall progress: in the side panel and on the taskbar button. */
+function renderTotal() {
+  const batch = state.batch;
+  $("#total").classList.toggle("hidden", !batch);
+  if (!batch) {
+    appWindow.setProgressBar({ status: "none" }).catch(() => {});
+    return;
+  }
+  // Bigger files count for more; the constant keeps tiny ones from counting for nothing.
+  let all = 0;
+  let ready = 0;
+  let finished = 0;
+  for (const f of batch.files) {
+    const weight = f.size + 300_000;
+    all += weight;
+    if (f.state === "working") ready += weight * Math.max(0, f.progress);
+    else if (f.state !== "queued") {
+      ready += weight;
+      finished++;
+    }
+  }
+  const part = ready / all;
+  const elapsed = Date.now() - batch.started;
+  $("#total-label").textContent = t("totalProgress", finished, batch.files.length);
+  $("#total-eta").textContent = elapsed > 2500 && part > 0.03 ? t("timeLeft", fmtTime(Math.max(1000, (elapsed * (1 - part)) / part))) : "";
+  $("#total-bar").style.width = `${part * 100}%`;
+  appWindow.setProgressBar({ status: "normal", progress: Math.round(part * 100) }).catch(() => {});
+}
+
+// Small files finish by the hundred per second; draw them together. Not requestAnimationFrame,
+// which stops while the window is minimized, exactly when the taskbar progress matters.
+const dirty = new Set();
+let flushTimer = 0;
+
+function flush() {
+  flushTimer = 0;
+  for (const file of dirty) updateRow(file);
+  dirty.clear();
+  if (state.batch) renderTotal();
 }
 
 listen("job", ({ payload: e }) => {
@@ -400,13 +508,17 @@ listen("job", ({ payload: e }) => {
   }
   if (e.outSize != null) file.outSize = e.outSize;
   file.error = e.error;
-  updateRow(file);
+  dirty.add(file);
+  flushTimer ||= setTimeout(flush, 60);
 });
 
 listen("batch", ({ payload: e }) => {
   state.running = false;
   state.canceling = false;
+  state.batch = null;
   renderAll();
+  renderTotal();
+  if (!document.hasFocus()) appWindow.requestUserAttention(2).catch(() => {}); // flash the taskbar button
   const box = $("#summary");
   const parts = [`<span>${t("summary", e.done, `<b>${fmtTime(e.millis)}</b>`)}</span>`];
   if (e.failed) parts.push(`<span class="bad">${t("summaryFailed", e.failed)}</span>`);
@@ -421,6 +533,8 @@ listen("batch", ({ payload: e }) => {
     hydrateIcons(box);
   }
   box.classList.remove("hidden");
+  if (e.canceled) state.autoStart.clear();
+  runAutoStart();
 });
 
 /* ---------- settings ---------- */
@@ -481,6 +595,7 @@ function bindSettings() {
   for (const [id, key] of [
     ["#fast", "fast"],
     ["#merge-pdf", "mergePdf"],
+    ["#gpu", "gpu"],
   ]) {
     const el = $(id);
     el.checked = s[key];
@@ -489,6 +604,16 @@ function bindSettings() {
       saveSettings();
     };
   }
+  invoke("gpu_available").then((ok) => $("#gpu-row").classList.toggle("hidden", !ok));
+
+  // Lives in the registry, not in our settings: the installer turns it on.
+  const menu = $("#explorer-menu");
+  invoke("explorer_menu").then((on) => (menu.checked = on));
+  menu.onchange = () =>
+    invoke("set_explorer_menu", { enabled: menu.checked }).catch((e) => {
+      menu.checked = !menu.checked;
+      toast(String(e));
+    });
 }
 
 function paintOut() {
@@ -512,7 +637,27 @@ async function chooseOutDir() {
   paintOut();
 }
 
-/* ---------- chrome: tabs, language, drag & drop ---------- */
+/* ---------- chrome: title bar, tabs, language, drag & drop ---------- */
+
+function bindWindow() {
+  const actions = {
+    minimize: () => appWindow.minimize(),
+    maximize: () => appWindow.toggleMaximize(),
+    close: () => appWindow.close(),
+  };
+  document.querySelectorAll("[data-window]").forEach((b) => (b.onclick = actions[b.dataset.window]));
+  const paint = async () => document.body.classList.toggle("maximized", await appWindow.isMaximized());
+  appWindow.onResized(paint);
+  paint();
+  window.addEventListener("focus", () => document.body.classList.remove("unfocused"));
+  window.addEventListener("blur", () => document.body.classList.add("unfocused"));
+  // Covers our button, Alt+F4 and the taskbar alike.
+  appWindow.onCloseRequested(async (event) => {
+    if (state.running && !(await tauri.dialog.ask(t("closeWhileRunning"), { title: "Ultimate Convertor", kind: "warning" }))) {
+      event.preventDefault();
+    }
+  });
+}
 
 function moveGlider() {
   const active = document.querySelector(".tab.active");
@@ -531,7 +676,7 @@ function applyLanguage() {
   applyStatic();
   document.querySelectorAll("[data-lang]").forEach((b) => b.classList.toggle("on", b.dataset.lang === lang));
   renderAll();
-  for (const f of state.files.values()) updateRow(f);
+  renderTotal();
   refreshTools();
   requestAnimationFrame(moveGlider);
 }
@@ -545,13 +690,11 @@ async function bindDragDrop() {
   const main = document.querySelector(".files-main");
   await tauri.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
     if (payload.type === "enter" || payload.type === "over") {
-      if (!state.running) {
-        showTab("files");
-        main.classList.add("dragging");
-      }
+      showTab("files");
+      main.classList.add("dragging");
     } else if (payload.type === "drop") {
       main.classList.remove("dragging");
-      if (!state.running) addPaths(payload.paths);
+      addPaths(payload.paths);
     } else {
       main.classList.remove("dragging");
     }
@@ -563,6 +706,7 @@ function bindActions() {
     const action = e.target.closest("[data-action]")?.dataset.action;
     if (action === "pick-files") pickFiles();
     else if (action === "pick-folder") pickFolder();
+    else if (action === "toggle-settings") $("#settings").classList.toggle("open");
     else if (action === "clear" && !state.running) {
       state.files.clear();
       state.order = [];
@@ -590,15 +734,24 @@ function bindActions() {
     } else if (e.ctrlKey && e.key === "Enter") {
       e.preventDefault();
       startOrStop();
+    } else if (e.ctrlKey && /^[1-4]$/.test(e.key)) {
+      e.preventDefault();
+      showTab(document.querySelectorAll(".tab")[e.key - 1].dataset.tab);
     }
   });
   window.addEventListener("resize", moveGlider);
+  const list = $("#files");
+  list.addEventListener("scroll", () => renderList(false), { passive: true });
+  new ResizeObserver(() => renderList(false)).observe(list);
 }
 
 hydrateIcons();
 renderFormatCloud();
 bindSettings();
 bindActions();
+bindWindow();
 initTools();
 applyLanguage();
 bindDragDrop();
+listen("incoming", onIncoming);
+onIncoming();
